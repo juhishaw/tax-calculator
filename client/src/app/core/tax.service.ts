@@ -5,6 +5,12 @@ import { TaxpayerDetails } from '../models/tax.model';
 import * as XLSX from 'xlsx';
 import * as FileSaver from 'file-saver';
 
+// FY 2025–26
+const CESS_RATE = 0.04;
+const OLD_STANDARD_DEDUCTION = 50000;
+const NEW_STANDARD_DEDUCTION = 75000;
+const OLD_REBATE_LIMIT = 500000; // Section 87A
+
 @Injectable({
   providedIn: 'root',
 })
@@ -16,18 +22,35 @@ export class TaxService {
     const taxableFoodCard = this.getTaxableFoodCard(data.foodCard || 0);
 
     const deductions = this.getDeductionBreakdown(data);
+    const standardDeduction = Math.min(data.salary || 0, OLD_STANDARD_DEDUCTION);
 
     const totalIncome =
       (data.salary || 0) + (data.spouseSupport ? data.spouseIncome || 0 : 0);
 
     const taxableIncome =
-      totalIncome - hraExemption - deductions.totalDeductions + taxableFoodCard;
+      totalIncome -
+      standardDeduction -
+      hraExemption -
+      deductions.totalDeductions +
+      taxableFoodCard;
 
-    return this.calculateOldTaxFromSlabs(taxableIncome);
+    // Section 87A rebate: no tax on taxable income up to ₹5L
+    if (taxableIncome <= OLD_REBATE_LIMIT) return 0;
+
+    return this.addCess(this.calculateOldTaxFromSlabs(taxableIncome));
   }
 
   calculateNewRegimeTax(data: TaxpayerDetails): number {
-    return this.getTaxWithMarginalRelief(data.salary);
+    const taxableIncome = Math.max(
+      0,
+      (data.salary || 0) - NEW_STANDARD_DEDUCTION,
+    );
+
+    return this.addCess(this.getTaxWithMarginalRelief(taxableIncome));
+  }
+
+  private addCess(tax: number): number {
+    return tax * (1 + CESS_RATE);
   }
 
   getHRAExemption(data: TaxpayerDetails): number {
@@ -50,22 +73,28 @@ export class TaxService {
     return this.calculateTax(income, slabs);
   }
 
+  // New regime, FY 2025–26, before cess
   getNewRegimeTax(taxableIncome: number): number {
+    // Section 87A rebate: no tax on taxable income up to ₹12L
     if (taxableIncome <= 1200000) return 0;
 
-    let tax = 0;
+    const slabs = [
+      { upTo: 400000, rate: 0 },
+      { upTo: 800000, rate: 0.05 },
+      { upTo: 1200000, rate: 0.1 },
+      { upTo: 1600000, rate: 0.15 },
+      { upTo: 2000000, rate: 0.2 },
+      { upTo: 2400000, rate: 0.25 },
+      { upTo: Infinity, rate: 0.3 },
+    ];
 
-    if (taxableIncome <= 1600000) {
-      tax += (taxableIncome - 1200000) * 0.15;
-    } else if (taxableIncome <= 2000000) {
-      tax += 400000 * 0.15;
-      tax += (taxableIncome - 1600000) * 0.2;
-    } else if (taxableIncome <= 2400000) {
-      tax += 400000 * 0.15 + 400000 * 0.2;
-      tax += (taxableIncome - 2000000) * 0.25;
-    } else {
-      tax += 400000 * 0.15 + 400000 * 0.2 + 400000 * 0.25;
-      tax += (taxableIncome - 2400000) * 0.3;
+    let tax = 0;
+    let lower = 0;
+
+    for (const { upTo, rate } of slabs) {
+      if (taxableIncome <= lower) break;
+      tax += (Math.min(taxableIncome, upTo) - lower) * rate;
+      lower = upTo;
     }
 
     return Math.round(tax);
@@ -95,7 +124,7 @@ export class TaxService {
       }
     }
 
-    return tax * 1.04; // Include 4% cess
+    return tax;
   }
 
   getSlabRate(taxableIncome: number): number {
